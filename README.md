@@ -21,7 +21,7 @@ OE/OpenATV feed recipe.
 
 **Component versions** (bumped by hand alongside each component's own version string)
 
-[![hlsdl](https://img.shields.io/badge/hlsdl-v0.40-blue)](hlsdl/)
+[![hlsdl](https://img.shields.io/badge/hlsdl-v0.41-blue)](hlsdl/)
 [![e2isubparser](https://img.shields.io/badge/e2isubparser-0.9.1-blue)](e2isubparser/)
 [![lsdir](https://img.shields.io/badge/lsdir-1.0-blue)](lsdir/)
 [![cmdwrap](https://img.shields.io/badge/cmdwrap-2.0-blue)](cmdwrap/)
@@ -107,7 +107,8 @@ initialization segments (fMP4 and TS; a repeated map is written once, a new
 one after a discontinuity also in live streams), `EXT-X-BYTERANGE`, discontinuities,
 AES-128 / SAMPLE-AES decryption (each segment with the key, IV and method -
 including `METHOD=NONE` - in force where it stands), and TS segments disguised
-as images (an image header in front of the MPEG-TS data is cut off).
+as images (an image header in front of the MPEG-TS data is cut off; a PNG with
+the MPEG-TS in its pixels - `KWP1` header or `kwLn` chunk - is decoded).
 `EXT-X-KEY` and `EXT-X-MAP` attributes may come in any order. A segment that
 cannot be fetched (an empty body counts as failed), decrypted or written fails
 a VOD download (exit code 1, resumable with `-R`), as does an init segment

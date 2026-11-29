@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: install deps
-        run: sudo apt-get update && sudo apt-get -y install libcurl4-openssl-dev libssl-dev ffmpeg
+        run: sudo apt-get update && sudo apt-get -y install libcurl4-openssl-dev libssl-dev zlib1g-dev ffmpeg
       - name: make
         run: make -C hlsdl
       - name: TS stream (AES-128, muxed)
@@ -233,6 +233,88 @@ jobs:
           ls -l out_live_dis.ts
           test "$(head -c 1 out_live_dis.ts | od -An -tx1 | tr -d ' \n')" = 47
           ffprobe -v error -show_entries stream=codec_type -of csv=p=0 out_live_dis.ts | grep -q video
+      - name: fixture - TS data in the pixels of PNG segments (VOD + HTTP)
+        run: |
+          set -eux
+          cd fx
+          # img*.ts / ref_img.ts come from the step above. Every segment becomes
+          # a real PNG whose pixel bytes are the TS data: RGB with a "KWP1"
+          # header, RGBA (alpha dropped by the decoder) with a "kwLn" chunk,
+          # grey with no length at all (TS packets up to the zero padding);
+          # the rows cycle through all five PNG filters and
+          # the image data is split over two IDAT chunks. "pic" is an ordinary
+          # picture (no KWP1 header, no kwLn chunk) that must stay untouched
+          cat > pxgen.py <<'EOF'
+          import struct, sys, zlib
+
+          def chunk(kind, body):
+              return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xffffffff)
+
+          def paeth(a, b, c):
+              pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+              return a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+
+          def encode(data, color, bpp, keep, filters, extra=b""):
+              width = 97
+              height = -(-len(data) // (width * keep))
+              data += b"\0" * (width * height * keep - len(data))
+              rows, prev = [], bytes(width * bpp)
+              for y in range(height):
+                  line = data[y * width * keep:(y + 1) * width * keep]
+                  if keep != bpp:
+                      line = b"".join(line[i:i + keep] + b"\xff" for i in range(0, len(line), keep))
+                  f = filters[y % len(filters)]
+                  enc = bytearray()
+                  for i in range(len(line)):
+                      a = line[i - bpp] if i >= bpp else 0
+                      b = prev[i]
+                      c = prev[i - bpp] if i >= bpp else 0
+                      p = (0, a, b, (a + b) >> 1, paeth(a, b, c))[f]
+                      enc.append((line[i] - p) & 255)
+                  rows.append(bytes([f]) + bytes(enc))
+                  prev = line
+              z = zlib.compress(b"".join(rows), 9)
+              half = len(z) // 2
+              return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color, 0, 0, 0)) + extra
+                      + chunk(b"IDAT", z[:half]) + chunk(b"IDAT", z[half:]) + chunk(b"IEND", b""))
+
+          for n, src in enumerate(sys.argv[1:]):
+              with open(src, "rb") as f:
+                  ts = f.read()
+              kwp1 = b"KWP1" + struct.pack(">I", len(ts)) + ts
+              if n % 3 == 0:
+                  png = encode(kwp1, 2, 3, 3, (0, 1, 2, 3, 4))
+              elif n % 3 == 1:
+                  png = encode(ts, 6, 4, 3, (4, 3, 2, 1, 0), chunk(b"kwLn", struct.pack(">I", len(ts))))
+              else:
+                  png = encode(ts, 0, 1, 1, (4,))
+              with open("px%d.image" % n, "wb") as f:
+                  f.write(png)
+          with open("pic.image", "wb") as f:
+              f.write(encode(b"\x10" * 4000, 2, 3, 3, (0, 2)))
+          EOF
+          python3 pxgen.py $(grep '\.ts$' img.m3u8)
+          awk '/\.ts$/ { sub(/^img/, "px"); sub(/\.ts$/, ".image") } { print }' img.m3u8 > px.m3u8
+          cat px.m3u8
+          timeout 60 ../hlsdl/hlsdl -f -o out_px.ts px.m3u8 2>px.log
+          cat px.log
+          grep -q 'in their pixels' px.log
+          cmp out_px.ts ref_img.ts
+          # over HTTP (the curl buffer goes through the same decoder)
+          python3 -m http.server 8212 &
+          srv=$!
+          for _ in $(seq 20); do
+            curl -sf -o /dev/null http://127.0.0.1:8212/px.m3u8 && break
+            sleep 0.5
+          done
+          timeout 60 ../hlsdl/hlsdl -f -o out_px_http.ts "http://127.0.0.1:8212/px.m3u8"
+          kill $srv 2>/dev/null || true
+          cmp out_px_http.ts ref_img.ts
+          # the ordinary picture is written as it is (no TS, no decoding)
+          printf '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\npic.image\n#EXT-X-ENDLIST\n' > pic.m3u8
+          timeout 30 ../hlsdl/hlsdl -f -o out_pic.ts pic.m3u8 2>pic.log || true
+          cat pic.log
+          if grep -q 'in their pixels' pic.log; then exit 1; fi
       - name: fixture - TS video + separate audio playlist (A/V merge)
         run: |
           set -eux
