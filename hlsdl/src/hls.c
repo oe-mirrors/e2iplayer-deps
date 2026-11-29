@@ -20,6 +20,7 @@
 #endif
 
 #include <inttypes.h>
+#include <zlib.h>        /* inflate for PNG segments with the TS in their pixels */
 
 #include "curl.h"
 #include "hls.h"
@@ -2006,6 +2007,201 @@ static int detect_media_type(hls_media_playlist_t *me, const struct ByteBuffer *
     return 0;
 }
 
+/* Segments that are real PNG images with the MPEG-TS hidden in their pixels
+ * (11.2026: live streams on TikTok's image CDN and on hls.st). The image is
+ * decoded like a browser's canvas would: IDAT inflated, the filter of every
+ * row undone, the alpha byte of every pixel dropped. The pixel bytes are then
+ * either "KWP1" + a 32-bit big-endian length + the TS data, or the TS data
+ * cut to the length held in a private "kwLn" chunk, or - neither there - TS
+ * packets up to the zero padding of the last rows. The older trick - a small
+ * PNG with the TS data behind its IEND chunk - is left to the cut below.
+ * Only 8-bit, non-interlaced grey / RGB / grey+alpha / RGBA images qualify. */
+#define PIXEL_PNG_MAX_RAW (256u * 1024u * 1024u)
+
+static uint32_t read_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static int png_paeth(int a, int b, int c)
+{
+    int pa = abs(b - c), pb = abs(a - c), pc = abs(a + b - 2 * c);
+    if (pa <= pb && pa <= pc) {
+        return a;
+    }
+    return pb <= pc ? b : c;
+}
+
+/* 1: seg now holds the TS data of a pixel PNG; 0: no such PNG; -1: a PNG
+ * that could not be decoded. Nothing is changed unless 1 - the caller then
+ * goes on with the image head cut as before. */
+static int decode_pixel_png(struct ByteBuffer *seg)
+{
+    static bool warned = false;
+    const uint8_t *d = seg->data;
+    size_t len = (size_t)seg->len;
+
+    if (len < 8 + 25 || memcmp(d, "\x89PNG\r\n\x1a\n", 8)) {
+        return 0;
+    }
+
+    /* pass 1: header, payload length chunk, IDAT size; stop at IEND */
+    uint32_t width = 0, height = 0;
+    int depth = 0, color = -1, interlace = 0;
+    int64_t kwln = -1;
+    size_t idat_size = 0, pos = 8;
+    bool ihdr = false;
+    while (pos + 12 <= len) {
+        uint32_t clen = read_be32(d + pos);
+        const uint8_t *type = d + pos + 4, *body = d + pos + 8;
+        if (clen > len - pos - 12) {
+            return 0;   /* truncated: not a complete image */
+        }
+        if (!memcmp(type, "IHDR", 4) && clen >= 13) {
+            width = read_be32(body);
+            height = read_be32(body + 4);
+            depth = body[8];
+            color = body[9];
+            interlace = body[12];
+            ihdr = true;
+        } else if (!memcmp(type, "kwLn", 4) && clen == 4) {
+            kwln = read_be32(body);
+        } else if (!memcmp(type, "IDAT", 4)) {
+            idat_size += clen;
+        } else if (!memcmp(type, "IEND", 4)) {
+            if (pos + 12 < len && d[pos + 12] == TS_SYNC_BYTE) {
+                return 0;   /* TS data behind the image: the old trick */
+            }
+            break;
+        }
+        pos += 12 + (size_t)clen;
+    }
+    int bpp = color == 0 ? 1 : color == 2 ? 3 : color == 4 ? 2 : color == 6 ? 4 : 0;
+    if (!ihdr || depth != 8 || interlace || !bpp || !idat_size || !width || !height) {
+        return 0;
+    }
+    uint64_t stride = (uint64_t)width * (uint64_t)bpp;
+    uint64_t raw_size = (stride + 1) * (uint64_t)height;
+    if (raw_size > PIXEL_PNG_MAX_RAW) {
+        MSG_WARNING("PNG segment of %ux%u is too large to decode.\n", width, height);
+        return -1;
+    }
+
+    /* pass 2: inflate the IDAT chunks one after the other */
+    uint8_t *raw = malloc((size_t)raw_size);
+    if (!raw) {
+        return -1;
+    }
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (inflateInit(&zs) != Z_OK) {
+        free(raw);
+        return -1;
+    }
+    zs.next_out = raw;
+    zs.avail_out = (uInt)raw_size;
+    int zret = Z_OK;
+    pos = 8;
+    while (pos + 12 <= len && zret == Z_OK) {
+        uint32_t clen = read_be32(d + pos);
+        if (!memcmp(d + pos + 4, "IEND", 4)) {
+            break;
+        }
+        if (!memcmp(d + pos + 4, "IDAT", 4) && clen) {
+            zs.next_in = (Bytef *)(d + pos + 8);
+            zs.avail_in = clen;
+            while (zs.avail_in && zret == Z_OK) {
+                zret = inflate(&zs, Z_NO_FLUSH);
+                if (zret == Z_OK && !zs.avail_out && zs.avail_in) {
+                    zret = Z_BUF_ERROR;   /* more data than the image holds */
+                }
+            }
+        }
+        pos += 12 + (size_t)clen;
+    }
+    size_t got = (size_t)raw_size - zs.avail_out;
+    inflateEnd(&zs);
+    if ((zret != Z_OK && zret != Z_STREAM_END) || got != (size_t)raw_size) {
+        MSG_WARNING("PNG segment could not be inflated (%d, %zu of %" PRIu64 " bytes).\n", zret, got, raw_size);
+        free(raw);
+        return -1;
+    }
+
+    /* undo the row filters in place, then keep the colour bytes of every
+     * pixel (the alpha byte goes) */
+    int keep = (color == 4 || color == 6) ? bpp - 1 : bpp;
+    size_t out_size = (size_t)width * (size_t)height * (size_t)keep;
+    uint8_t *out = malloc(out_size + 1);
+    if (!out) {
+        free(raw);
+        return -1;
+    }
+    size_t s = (size_t)stride, o = 0;
+    const uint8_t *prev = NULL;
+    for (uint32_t y = 0; y < height; y++) {
+        uint8_t *row = raw + (size_t)y * (s + 1);
+        int filter = row[0];
+        uint8_t *px = row + 1;
+        if (filter > 4) {
+            MSG_WARNING("PNG segment has an unknown row filter %d.\n", filter);
+            free(raw);
+            free(out);
+            return -1;
+        }
+        for (size_t i = 0; i < s && filter; i++) {
+            int a = i >= (size_t)bpp ? px[i - bpp] : 0;
+            int b = prev ? prev[i] : 0;
+            int c = (prev && i >= (size_t)bpp) ? prev[i - bpp] : 0;
+            int p = filter == 1 ? a : filter == 2 ? b : filter == 3 ? (a + b) >> 1 : png_paeth(a, b, c);
+            px[i] = (uint8_t)(px[i] + p);
+        }
+        if (keep == bpp) {
+            memcpy(out + o, px, s);
+            o += s;
+        } else {
+            for (size_t i = 0; i < s; i += (size_t)bpp) {
+                memcpy(out + o, px + i, (size_t)keep);
+                o += (size_t)keep;
+            }
+        }
+        prev = px;
+    }
+    free(raw);
+
+    size_t start = 0, size = 0;
+    if (out_size >= 8 && !memcmp(out, "KWP1", 4) && read_be32(out + 4) <= out_size - 8) {
+        start = 8;
+        size = read_be32(out + 4);
+    } else if (kwln >= 0 && (uint64_t)kwln <= out_size) {
+        size = (size_t)kwln;
+    } else if (out_size >= TS_PACKET_LENGTH && out[0] == TS_SYNC_BYTE) {
+        /* no length at all, but the pixels start with a TS packet: whole
+         * packets up to the padding that fills the last rows */
+        size = out_size / TS_PACKET_LENGTH * TS_PACKET_LENGTH;
+        while (size >= TS_PACKET_LENGTH && out[size - TS_PACKET_LENGTH] != TS_SYNC_BYTE) {
+            size -= TS_PACKET_LENGTH;
+        }
+    } else {
+        /* an ordinary picture: left to the image head cut */
+        free(out);
+        return 0;
+    }
+    if (size > INT_MAX) {
+        free(out);
+        return -1;
+    }
+    memmove(out, out + start, size);
+    out[size] = '\0';
+    free(seg->data);
+    seg->data = out;
+    seg->len = (int)size;
+    if (!warned) {
+        MSG_WARNING("Segments are PNG images with the MPEG-TS in their pixels - decoding them.\n");
+        warned = true;
+    }
+    return 1;
+}
+
 /* Some CDNs disguise MPEG-TS segments as images: a small PNG/JPEG/GIF/WEBP
  * sits in front of the TS data (e.g. live streams whose segments are served
  * from an image CDN). Written as-is, the output starts with the image and no
@@ -2032,6 +2228,10 @@ static void strip_disguise_prefix(struct ByteBuffer *seg)
               || !memcmp(d, "GIF8", 4)
               || (!memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4));
     if (!image) {
+        return;
+    }
+    /* a PNG whose pixels are the segment: nothing to cut */
+    if (decode_pixel_png(seg) == 1) {
         return;
     }
 

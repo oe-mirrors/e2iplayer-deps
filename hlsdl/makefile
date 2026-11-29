@@ -27,7 +27,7 @@ CFLAGS+=-D_FILE_OFFSET_BITS=64
 ifeq ("$(OSNAME)", "mingw32")
 	LDFLAGS+=-Wl,-Bstatic -lpthread -lcurl  -lssl -lcrypto -lwsock32 -lws2_32 -lwldap32 -lz
 else
-	LDFLAGS+=-lpthread -lcurl -lcrypto
+	LDFLAGS+=-lpthread -lcurl -lcrypto -lz
 endif
 
 
